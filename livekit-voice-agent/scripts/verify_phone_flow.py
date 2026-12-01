@@ -75,6 +75,11 @@ async def main():
         source = rtc.AudioSource(24000, 1)
         track = rtc.LocalAudioTrack.create_audio_track('phone-microphone', source)
         await phone.local_participant.publish_track(track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
+        # Real visitors often wait before pressing; idle STT sockets must not end the session.
+        idle_secs = float(os.getenv('PHONE_IDLE_SECS', '0'))
+        if idle_secs:
+            print(f'Waiting {idle_secs:.0f}s idle before speaking...', flush=True)
+            await asyncio.sleep(idle_secs)
         await phone.local_participant.publish_data(json.dumps({'v': 1, 'e': 'press'}), topic='lk-avatar-ptt')
         # Silence starts the newly subscribed audio stream before the known speech.
         silence = rtc.AudioFrame(b'\0\0' * 2400, 24000, 1, 2400)

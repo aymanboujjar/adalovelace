@@ -63,6 +63,13 @@ class PhoneFlowTests(unittest.IsolatedAsyncioTestCase):
         self.room.emit("participant_connected", SimpleNamespace(identity="phone-other"))
         self.session.room_io.set_participant.assert_not_called()
 
+    async def test_phone_takes_input_from_auto_linked_kiosk(self):
+        self.session.room_io.linked_participant = SimpleNamespace(identity="user-kiosk")
+        _attach_prefer_phone_mic(self.session, self.room)
+        self.session.room_io.set_participant.reset_mock()
+        self.room.emit("participant_connected", SimpleNamespace(identity="phone-new"))
+        self.session.room_io.set_participant.assert_called_once_with("phone-new")
+
 
 if __name__ == "__main__":
     unittest.main()

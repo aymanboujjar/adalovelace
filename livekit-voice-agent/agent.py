@@ -15,7 +15,8 @@ import json
 import os
 from dotenv import load_dotenv
 from livekit import agents, rtc
-from livekit.agents import AgentSession, Agent, JobProcess, room_io
+from livekit.agents import AgentSession, Agent, JobProcess, room_io, APIConnectOptions
+from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.log import logger
 from livekit.plugins import silero, langchain, elevenlabs
 from graph import create_workflow
@@ -92,7 +93,11 @@ def _attach_prefer_phone_mic(session: AgentSession, room: rtc.Room) -> None:
         rio.unset_participant()
 
     def on_participant_connected(p: rtc.RemoteParticipant) -> None:
-        if p.identity.startswith(PHONE_MIC_ID_PREFIX) and rio.linked_participant is None:
+        linked = rio.linked_participant
+        # RoomIO may auto-link the kiosk (user-*); a phone must always take over input.
+        if p.identity.startswith(PHONE_MIC_ID_PREFIX) and (
+            linked is None or not linked.identity.startswith(PHONE_MIC_ID_PREFIX)
+        ):
             switch_to_phone(p)
 
     def on_participant_disconnected(p: rtc.RemoteParticipant) -> None:
@@ -191,6 +196,12 @@ async def my_agent(ctx: agents.JobContext):
         vad=ctx.proc.userdata["vad"],
         turn_detection="manual",
         preemptive_generation=False,
+        # Push-to-talk sends no audio between presses, so ElevenLabs closes the idle
+        # socket (~15s). The default 3 retries would end the session after ~45s of
+        # silence; keep reconnecting instead (count resets on each final transcript).
+        conn_options=SessionConnectOptions(
+            stt_conn_options=APIConnectOptions(max_retry=1_000_000, retry_interval=1.0),
+        ),
     )
 
     session.input.set_audio_enabled(False)
