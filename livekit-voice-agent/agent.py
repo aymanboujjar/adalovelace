@@ -146,6 +146,7 @@ def _register_ptt_data_handler(room: rtc.Room, session: AgentSession) -> None:
         if not isinstance(payload, dict) or payload.get("v") != 1:
             return
         action = payload.get("e")
+        logger.info("Push-to-talk %s from %s", action, part.identity)
         if action == "release":
             if ptt_owner != part.identity:
                 return

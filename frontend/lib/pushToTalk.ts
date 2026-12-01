@@ -51,5 +51,21 @@ export function createPushToTalk(callbacks: Callbacks) {
     });
     return operation;
   };
-  return { press, release };
+  /**
+   * Publish the mic once on connect, then mute it, so the first press only unmutes
+   * (instant) instead of waiting for permission + track publication.
+   */
+  const prepare = () => {
+    operation = operation.then(async () => {
+      if (pending) return;
+      try {
+        await callbacks.microphone(true);
+        if (!pending) await callbacks.microphone(false);
+      } catch (error) {
+        callbacks.error(error);
+      }
+    });
+    return operation;
+  };
+  return { press, release, prepare };
 }

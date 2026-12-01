@@ -30,6 +30,12 @@ export function PushToTalkBar({ disabled = false }: { disabled?: boolean }) {
     error: (err) => setError(err instanceof Error ? err.message : "Microphone failed. Check permission and reconnect."),
   }), [room, agentIdentity]);
 
+  // Warm the mic as soon as the phone is connected so the first press is instant.
+  const connected = connectionState === ConnectionState.Connected;
+  useEffect(() => {
+    if (connected) void controller.prepare();
+  }, [connected, controller]);
+
   useEffect(() => {
     const stop = () => void controller.release();
     const hide = () => { if (document.hidden) stop(); };

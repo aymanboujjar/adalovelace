@@ -33,6 +33,7 @@ test('release during microphone permission never leaves the microphone on', asyn
   const opening = ptt.press();
   await Promise.resolve();
   const closing = ptt.release();
+  await new Promise(setImmediate);
   allow();
   await Promise.all([opening, closing]);
   assert.deepEqual(calls, [true, false]);
@@ -65,4 +66,20 @@ test('a failed control message stops the microphone and reports the error', asyn
   await ptt.release();
   assert.deepEqual(calls, [true, false]);
   assert.equal(errors[0].message, 'Connection lost');
+});
+
+test('prepare publishes then mutes; a press right after prepare keeps the mic on', async () => {
+  const idle = setup();
+  await idle.ptt.prepare();
+  assert.deepEqual(idle.calls, [true, false]);
+
+  let allow;
+  const busy = setup((enabled) => enabled && !allow ? new Promise((r) => { allow = r; }) : undefined);
+  const warming = busy.ptt.prepare();
+  const pressing = busy.ptt.press();
+  await new Promise(setImmediate);
+  allow();
+  await Promise.all([warming, pressing]);
+  // Warm-up yields to the press: one publish, never muted, then the press signal.
+  assert.deepEqual(busy.calls, [true, 'press']);
 });
