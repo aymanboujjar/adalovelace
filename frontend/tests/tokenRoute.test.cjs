@@ -30,27 +30,37 @@ process.env.LIVEKIT_API_KEY = 'test-key';
 process.env.LIVEKIT_API_SECRET = 'test-secret';
 process.env.LIVEKIT_URL = 'wss://test.invalid';
 process.env.LIVEKIT_AGENT_NAME = 'default';
+const ROOM = 'ada-test1234';
 
 test('concurrent kiosk connections dispatch one agent', async () => {
   const api = route();
-  await Promise.all([api.post({}), api.post({})]);
+  await Promise.all([api.post({ roomName: ROOM }), api.post({ roomName: ROOM })]);
   assert.equal(api.created(), 1);
 });
 
 test('phone connection does not dispatch another agent', async () => {
   const api = route();
-  await api.post({ skipAgentDispatch: true });
+  await api.post({ roomName: ROOM, skipAgentDispatch: true });
   assert.equal(api.created(), 0);
 });
 
 test('a pending assignment prevents duplicate dispatch', async () => {
   const api = route([{ agentName: 'default', state: { jobs: [] } }]);
-  await api.post({});
+  await api.post({ roomName: ROOM });
   assert.equal(api.created(), 0);
 });
 
 test('an ended assignment allows the worker to be dispatched again', async () => {
   const api = route([{ agentName: 'default', state: { jobs: [{ state: { endedAt: 123n } }] } }]);
-  await api.post({});
+  await api.post({ roomName: ROOM });
   assert.equal(api.created(), 1);
+});
+
+test('missing or shared room is rejected without dispatching', async () => {
+  const api = route();
+  for (const body of [{}, { roomName: 'voice-agent-room' }]) {
+    const res = await api.post(body);
+    assert.match(res.error, /room/i);
+  }
+  assert.equal(api.created(), 0);
 });

@@ -115,12 +115,12 @@ def _attach_prefer_phone_mic(session: AgentSession, room: rtc.Room) -> None:
     room.on("participant_connected", on_participant_connected)
     room.on("participant_disconnected", on_participant_disconnected)
 
+    # No phone yet: leave RoomIO as is. Unsetting the participant at startup stalls the
+    # greeting; audio input is already disabled until the phone presses push-to-talk.
     for rp in room.remote_participants.values():
         if rp.identity.startswith(PHONE_MIC_ID_PREFIX):
             switch_to_phone(rp)
             break
-    else:
-        detach_stt_input()
 
 
 def _register_ptt_data_handler(room: rtc.Room, session: AgentSession) -> None:
@@ -182,6 +182,23 @@ def _register_ptt_data_handler(room: rtc.Room, session: AgentSession) -> None:
     room.on("participant_disconnected", on_disconnect)
 
 
+KIOSK_ID_PREFIX = "user-"
+
+
+def _end_when_kiosk_leaves(room: rtc.Room, shutdown) -> None:
+    """Each kiosk visit has its own room; when its screen leaves, Ada's job is done."""
+
+    def on_participant_disconnected(p: rtc.RemoteParticipant) -> None:
+        if not p.identity.startswith(KIOSK_ID_PREFIX):
+            return
+        if any(rp.identity.startswith(KIOSK_ID_PREFIX) for rp in room.remote_participants.values()):
+            return
+        logger.info("Kiosk left room; ending session")
+        shutdown("kiosk left")
+
+    room.on("participant_disconnected", on_participant_disconnected)
+
+
 async def my_agent(ctx: agents.JobContext):
     await ctx.connect()
 
@@ -211,6 +228,17 @@ async def my_agent(ctx: agents.JobContext):
     )
     _register_ptt_data_handler(ctx.room, session)
     _attach_prefer_phone_mic(session, ctx.room)
+    _end_when_kiosk_leaves(ctx.room, ctx.shutdown)
+
+    @session.on("user_input_transcribed")
+    def _log_user(ev) -> None:
+        if ev.is_final:
+            logger.info("User said: %s", ev.transcript[:200])
+
+    @session.on("conversation_item_added")
+    def _log_reply(ev) -> None:
+        if getattr(ev.item, "role", None) == "assistant":
+            logger.info("Ada replied: %s", (ev.item.text_content or "")[:200])
     await session.generate_reply(instructions=(
         "This is the opening greeting only. Speak in Moroccan Arabic (Darija). "
         "Start with this exact Arabic sentence: السلام عليكم. "

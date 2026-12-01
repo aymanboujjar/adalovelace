@@ -35,7 +35,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const room = roomName || "voice-agent-room";
+    // One room per kiosk visit (see app/page.tsx); a shared room piles up agents.
+    if (!roomName || !/^ada-[a-z0-9]{6,24}$/.test(roomName)) {
+      return NextResponse.json({ error: "Invalid or missing room. Reload the page." }, { status: 400 });
+    }
+    const room = roomName;
     const identity = participantName || `user-${Date.now()}`;
 
     const at = new AccessToken(apiKey, apiSecret, {

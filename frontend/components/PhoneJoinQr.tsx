@@ -6,18 +6,27 @@ import { QRCodeSVG } from "qrcode.react";
 type Props = {
   /** Slightly smaller QR when shown alongside connected UI */
   compact?: boolean;
+  /** Kiosk room the phone must join. */
+  room?: string;
 };
 
 /**
  * QR for phone mic mode (?join=1&role=mic).
  * URL comes from GET /api/join-url so localhost is replaced with the machine LAN IP when possible.
  */
-export function PhoneJoinQr({ compact }: Props) {
+export function PhoneJoinQr({ compact, room }: Props) {
   const [joinUrl, setJoinUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+
+    function withRoom(url: string): string {
+      if (!room) return url;
+      const u = new URL(url);
+      u.searchParams.set("room", room);
+      return u.toString();
+    }
 
     async function load() {
       setError(null);
@@ -28,7 +37,7 @@ export function PhoneJoinQr({ compact }: Props) {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
         if (data.url && !cancelled) {
-          setJoinUrl(data.url);
+          setJoinUrl(withRoom(data.url));
           return;
         }
       } catch {
@@ -48,7 +57,7 @@ export function PhoneJoinQr({ compact }: Props) {
         u.hash = "";
         u.searchParams.set("join", "1");
         u.searchParams.set("role", "mic");
-        if (!cancelled) setJoinUrl(u.toString());
+        if (!cancelled) setJoinUrl(withRoom(u.toString()));
       } catch {
         if (!cancelled) {
           setJoinUrl(null);
@@ -61,7 +70,7 @@ export function PhoneJoinQr({ compact }: Props) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [room]);
 
   const size = compact ? 104 : 128;
 

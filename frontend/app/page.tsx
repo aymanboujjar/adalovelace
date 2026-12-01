@@ -22,7 +22,12 @@ import { ConnectionStatusBar } from "@/components/ConnectionStatusBar";
 import { PushToTalkBar } from "@/components/PushToTalkBar";
 import { isVoiceAgentParticipant } from "@/lib/livekitParticipants";
 
-const ROOM_NAME = "voice-agent-room";
+const ROOM_PARAM_PATTERN = /^ada-[a-z0-9]{6,24}$/;
+
+/** Each kiosk visit gets its own room so one Ada serves one screen. */
+function newKioskRoom(): string {
+  return `ada-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+}
 const AvatarScene = dynamic(() => import("@/components/AvatarScene").then((module) => module.AvatarScene), { ssr: false });
 
 const SESSION_AUTOJOIN_KEY = "ada_qr_autojoin";
@@ -59,10 +64,12 @@ function RoomContent({
   onDisconnect,
   setAudioSceneProps,
   dispatchWarning,
+  roomName,
 }: {
   onDisconnect: () => void;
   setAudioSceneProps: (p: typeof DEFAULT_AUDIO_PROPS) => void;
   dispatchWarning: string | null;
+  roomName: string;
 }) {
   const { volume, bandsRef } = useRemoteAudioLevel();
   const { lipSyncRef, consumeVisemes } = useLipSync();
@@ -114,7 +121,7 @@ function RoomContent({
         <summary>Connection details</summary>
         <ConnectionStatusBar variant="kiosk" />
       </details>
-      <PhoneJoinQr compact />
+      <PhoneJoinQr compact room={roomName} />
       <div className="controls">
         <button className="btn-disconnect" onClick={onDisconnect}>
           Disconnect
@@ -196,6 +203,11 @@ function MicOnlyRoomContent({
 function HomeContent() {
   const searchParams = useSearchParams();
   const roleMic = searchParams.get("role") === "mic";
+  const phoneRoom = searchParams.get("room");
+  // Phone joins the kiosk's room from the QR; the kiosk creates a fresh one per visit.
+  const [roomName] = useState(() =>
+    roleMic ? (phoneRoom && ROOM_PARAM_PATTERN.test(phoneRoom) ? phoneRoom : null) : newKioskRoom()
+  );
   const [token, setToken] = useState<string | null>(null);
   const [serverUrl, setServerUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "error">("idle");
@@ -206,12 +218,17 @@ function HomeContent() {
   const connect = useCallback(async (): Promise<boolean> => {
     setStatus("connecting");
     setError(null);
+    if (!roomName) {
+      setError("This link is missing its session. Scan the QR code on the main screen again.");
+      setStatus("error");
+      return false;
+    }
     try {
       const res = await fetch("/api/livekit-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          roomName: ROOM_NAME,
+          roomName,
           participantName: roleMic
             ? `phone-${Math.random().toString(36).slice(2, 10)}`
             : `user-${Math.random().toString(36).slice(2, 8)}`,
@@ -236,7 +253,7 @@ function HomeContent() {
       setStatus("error");
       return false;
     }
-  }, [roleMic]);
+  }, [roleMic, roomName]);
 
   useEffect(() => {
     if (searchParams.get("join") !== "1") return;
@@ -314,14 +331,14 @@ function HomeContent() {
             {roleMic ? (
               <MicOnlyRoomContent onDisconnect={handleDisconnect} dispatchWarning={dispatchWarning} />
             ) : (
-              <RoomContent onDisconnect={handleDisconnect} setAudioSceneProps={setAudioSceneProps} dispatchWarning={dispatchWarning} />
+              <RoomContent onDisconnect={handleDisconnect} setAudioSceneProps={setAudioSceneProps} dispatchWarning={dispatchWarning} roomName={roomName ?? ""} />
             )}
           </div>
         </LiveKitRoom>
       ) : (
         <>
           {roleMic ? <h1 className="title">Ada <span>·</span> phone mic</h1> : null}
-          {!roleMic ? <PhoneJoinQr /> : null}
+          {!roleMic && roomName ? <PhoneJoinQr room={roomName} /> : null}
           <div className={`status ${status === "error" ? "disconnected" : ""}`}>
             {status === "idle" &&
               (roleMic

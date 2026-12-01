@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from agent import _register_ptt_data_handler, _attach_prefer_phone_mic
+from agent import _register_ptt_data_handler, _attach_prefer_phone_mic, _end_when_kiosk_leaves
 
 
 class Room:
@@ -69,6 +69,18 @@ class PhoneFlowTests(unittest.IsolatedAsyncioTestCase):
         self.session.room_io.set_participant.reset_mock()
         self.room.emit("participant_connected", SimpleNamespace(identity="phone-new"))
         self.session.room_io.set_participant.assert_called_once_with("phone-new")
+
+    async def test_session_ends_when_last_kiosk_leaves(self):
+        shutdown = Mock()
+        _end_when_kiosk_leaves(self.room, shutdown)
+        self.room.emit("participant_disconnected", self.phone)
+        shutdown.assert_not_called()
+        self.room.remote_participants = {"k2": SimpleNamespace(identity="user-other")}
+        self.room.emit("participant_disconnected", SimpleNamespace(identity="user-kiosk"))
+        shutdown.assert_not_called()
+        self.room.remote_participants = {}
+        self.room.emit("participant_disconnected", SimpleNamespace(identity="user-kiosk"))
+        shutdown.assert_called_once()
 
 
 if __name__ == "__main__":
