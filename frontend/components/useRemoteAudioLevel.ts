@@ -28,25 +28,27 @@ export function useRemoteAudioLevel(): {
   const bandsRef = useRef<AudioBands>(EMPTY);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const animationRef = useRef<number>(0);
-  const trackRef = useRef<MediaStreamTrack | null>(null);
 
   const tracks = useTracks(
     [Track.Source.Microphone, Track.Source.Unknown],
     { onlySubscribed: true }
   );
 
-  useEffect(() => {
-    const remoteAudio = tracks.find(
+  const remoteAudio = tracks.find(
       (t) =>
         !t.participant.isLocal &&
         isVoiceAgentParticipant(t.participant) &&
         t.publication.kind === Track.Kind.Audio &&
         t.publication.track?.mediaStreamTrack
     );
-    const track = remoteAudio?.publication.track?.mediaStreamTrack ?? null;
+  const track = remoteAudio?.publication.track?.mediaStreamTrack ?? null;
 
-    if (!track || track === trackRef.current) return;
-    trackRef.current = track;
+  useEffect(() => {
+    if (!track) {
+      bandsRef.current = { ...EMPTY };
+      setVolume(0);
+      return;
+    }
 
     const ctx = new AudioContext();
     const source = ctx.createMediaStreamSource(new MediaStream([track]));
@@ -54,6 +56,11 @@ export function useRemoteAudioLevel(): {
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.1; // minimal smoothing for tight sync
     source.connect(analyser);
+    // An analyser created after Connect can still start suspended by autoplay rules.
+    const resume = () => { if (ctx.state === "suspended") void ctx.resume().catch(() => {}); };
+    window.addEventListener("pointerdown", resume);
+    window.addEventListener("keydown", resume);
+    resume();
 
     const data = new Uint8Array(analyser.frequencyBinCount);
     const sampleRate = ctx.sampleRate;
@@ -80,6 +87,7 @@ export function useRemoteAudioLevel(): {
 
     let prevVol = 0;
     let frameCount = 0;
+    let publishedVolume = 0;
 
     function tick() {
       if (!analyserRef.current) return;
@@ -95,7 +103,10 @@ export function useRemoteAudioLevel(): {
       prevVol = vol;
 
       frameCount++;
-      if (frameCount % 3 === 0) setVolume(vol);
+      if (frameCount % 6 === 0 && Math.abs(vol - publishedVolume) > 0.015) {
+        publishedVolume = vol;
+        setVolume(vol);
+      }
 
       animationRef.current = requestAnimationFrame(tick);
     }
@@ -106,10 +117,14 @@ export function useRemoteAudioLevel(): {
     return () => {
       cancelAnimationFrame(animationRef.current);
       analyserRef.current = null;
-      trackRef.current = null;
-      ctx.close();
+      window.removeEventListener("pointerdown", resume);
+      window.removeEventListener("keydown", resume);
+      source.disconnect();
+      analyser.disconnect();
+      bandsRef.current = { ...EMPTY };
+      void ctx.close();
     };
-  }, [tracks]);
+  }, [track]);
 
   return { volume, bandsRef };
 }

@@ -8,10 +8,12 @@ import { textToVisemes, VISEME_MORPH_PRESETS, VISEME_KEYS } from "./visemeMap";
 import type { VisemeKey, MorphWeights } from "./visemeMap";
 import type { AudioBands } from "./useRemoteAudioLevel";
 import { isVoiceAgentParticipant } from "@/lib/livekitParticipants";
+import { damp, articulationLevel, transcriptionSuffix } from "@/lib/speechMotion";
 
 // ─── Scheduled viseme in the playback queue ────────────────────────────
 
 interface QueuedViseme {
+  segmentId: string;
   viseme: VisemeKey;
   morphs: MorphWeights;
 }
@@ -98,7 +100,7 @@ function textToExpression(text: string): { expression: ExpressionKey; intensity:
 // Average phoneme rate: ~13 phonemes/sec → ~77 ms per viseme.
 // We advance through the queue when audio is detected, at this base rate.
 // Slightly longer per-viseme duration so each mouth shape is clearer.
-const BASE_VISEME_DURATION_MS = 90;
+const BASE_VISEME_DURATION_MS = 72;
 // Minimum volume to consider the avatar "speaking"
 const SPEAK_THRESHOLD = 0.012;
 
@@ -130,7 +132,8 @@ export function useLipSync() {
   // Exposed state
   const lipSyncRef = useRef<LipSyncState>(EMPTY_STATE);
   // Track processed segment IDs to avoid duplicates
-  const processedIdsRef = useRef<Set<string>>(new Set());
+  const processedIdsRef = useRef<Map<string, string>>(new Map());
+  const silenceRef = useRef(0);
   // Current expression from the text being spoken (updated per segment)
   const currentExpressionRef = useRef<{ expression: ExpressionKey; intensity: number }>({
     expression: "neutral",
@@ -156,22 +159,27 @@ export function useLipSync() {
 
       for (const seg of segments) {
         // Skip already-processed segments
-        if (processedIdsRef.current.has(seg.id)) {
+        const previousText = processedIdsRef.current.get(seg.id) ?? "";
+        if (previousText === seg.text) {
           continue;
         }
-        processedIdsRef.current.add(seg.id);
+        processedIdsRef.current.set(seg.id, seg.text);
 
         if (processedIdsRef.current.size > 500) {
-          const ids = Array.from(processedIdsRef.current);
-          processedIdsRef.current = new Set(ids.slice(ids.length - 200));
+          const ids = Array.from(processedIdsRef.current.entries());
+          processedIdsRef.current = new Map(ids.slice(-200));
         }
 
         // Update expression from this segment's text (face adapts to what she's saying)
         currentExpressionRef.current = textToExpression(seg.text);
 
-        const visemeKeys = textToVisemes(seg.text);
+        if (!seg.text.startsWith(previousText)) {
+          queueRef.current = queueRef.current.filter((item) => item.segmentId !== seg.id);
+        }
+        const visemeKeys = textToVisemes(transcriptionSuffix(previousText, seg.text));
         for (const vk of visemeKeys) {
           queueRef.current.push({
+            segmentId: seg.id,
             viseme: vk,
             morphs: VISEME_MORPH_PRESETS[vk],
           });
@@ -184,8 +192,22 @@ export function useLipSync() {
   useEffect(() => {
     if (!room) return;
     room.on(RoomEvent.TranscriptionReceived, handleTranscription);
+    const reset = () => {
+      queueRef.current = [];
+      currentVisemeRef.current = null;
+      prevVisemeRef.current = null;
+      accumulatorRef.current = 0;
+      currentExpressionRef.current = { expression: "neutral", intensity: 0 };
+    };
+    const onAttributes = (changed: Record<string, string>, participant: Participant) => {
+      if (!isVoiceAgentParticipant(participant)) return;
+      if (changed["lk.agent.state"] && changed["lk.agent.state"] !== "speaking") reset();
+    };
+    room.on(RoomEvent.ParticipantAttributesChanged, onAttributes);
     return () => {
       room.off(RoomEvent.TranscriptionReceived, handleTranscription);
+      room.off(RoomEvent.ParticipantAttributesChanged, onAttributes);
+      reset();
     };
   }, [room, handleTranscription]);
 
@@ -207,23 +229,28 @@ export function useLipSync() {
       const vol = bands?.volume ?? 0;
       const speaking = vol > SPEAK_THRESHOLD;
       const queue = queueRef.current;
+      silenceRef.current = speaking ? 0 : silenceRef.current + dt;
+      if (silenceRef.current > 0.55) {
+        queue.length = 0;
+        currentExpressionRef.current = { expression: "neutral", intensity: 0 };
+      }
 
       // ── Advance through the queue when audio is playing ──
       if (speaking && queue.length > 0) {
         // Scale advancement by volume (louder = slightly faster articulation)
-        const speedScale = 0.7 + Math.min(vol, 0.5) * 0.6;
-        accumulatorRef.current += dtMs * speedScale;
+        accumulatorRef.current += dtMs;
 
-        if (accumulatorRef.current >= BASE_VISEME_DURATION_MS) {
-          accumulatorRef.current -= BASE_VISEME_DURATION_MS;
+        if (!currentVisemeRef.current || accumulatorRef.current >= BASE_VISEME_DURATION_MS) {
+          accumulatorRef.current = Math.max(0, accumulatorRef.current - BASE_VISEME_DURATION_MS);
           // Shift to next viseme
           prevVisemeRef.current = currentVisemeRef.current;
           currentVisemeRef.current = queue.shift() ?? null;
           blendRef.current = 0;
         }
-      } else if (!speaking && queue.length === 0) {
+      } else if (!speaking && silenceRef.current > 0.12) {
         // No audio and no queued visemes → decay to silence
         currentVisemeRef.current = null;
+        prevVisemeRef.current = null;
         accumulatorRef.current = 0;
       }
 
@@ -238,7 +265,7 @@ export function useLipSync() {
 
       const cur = currentVisemeRef.current;
       const prev = prevVisemeRef.current;
-      const blend = blendRef.current;
+      const blend = blendRef.current * blendRef.current * (3 - 2 * blendRef.current);
 
       if (cur) {
         // Current viseme (fading in)
@@ -256,12 +283,12 @@ export function useLipSync() {
       // ── Smooth towards target (exponential ease) ──
       const sw = smoothWeightsRef.current;
       const allKeys = Array.from(new Set([...Object.keys(targetWeights), ...Object.keys(sw)]));
-      const smoothSpeed = 22 * dt;
+      const envelope = articulationLevel(vol);
 
       for (const key of allKeys) {
-        const target = targetWeights[key] ?? 0;
+        const target = (targetWeights[key] ?? 0) * envelope;
         const current = sw[key] ?? 0;
-        sw[key] = current + (target - current) * smoothSpeed;
+        sw[key] = damp(current, target, target > current ? 24 : 18, dt);
         if (sw[key] < 0.001) sw[key] = 0;
       }
 
@@ -270,20 +297,19 @@ export function useLipSync() {
       const exprPreset = EXPRESSION_MORPH_PRESETS[expression];
       const exprTarget: Record<string, number> = {};
       for (const [k, v] of Object.entries(exprPreset)) {
-        exprTarget[k] = v * intensity;
+        exprTarget[k] = v * intensity * 0.45;
       }
       const sew = smoothExpressionWeightsRef.current;
       const exprKeys = Array.from(new Set([...Object.keys(exprTarget), ...Object.keys(sew)]));
-      const exprSpeed = 8 * dt; // slower blend so expression doesn't flicker
       for (const key of exprKeys) {
         const target = exprTarget[key] ?? 0;
         const current = sew[key] ?? 0;
-        sew[key] = current + (target - current) * exprSpeed;
+        sew[key] = damp(current, target, 5, dt);
         if (sew[key] < 0.001) sew[key] = 0;
       }
 
       // ── Expose state ──
-      const isActive = cur !== null || queue.length > 0;
+      const isActive = speaking && cur !== null;
       lipSyncRef.current = {
         morphWeights: sw,
         expressionWeights: sew,

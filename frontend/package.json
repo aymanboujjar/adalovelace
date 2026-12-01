@@ -9,6 +9,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint"
+    ,"test": "node --test tests/*.test.cjs"
   },
   "dependencies": {
     "@livekit/components-react": "^2.8.0",

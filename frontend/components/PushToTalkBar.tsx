@@ -1,107 +1,82 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useRoomContext, useConnectionState } from "@livekit/components-react";
+import { useEffect, useMemo, useState } from "react";
+import { useRoomContext, useConnectionState, useRemoteParticipants } from "@livekit/components-react";
 import { ConnectionState } from "livekit-client";
+import { createPushToTalk } from "@/lib/pushToTalk";
+import { isVoiceAgentParticipant } from "@/lib/livekitParticipants";
 
-/** Must match livekit-voice-agent/agent.py PTT_TOPIC */
 export const PTT_DATA_TOPIC = "lk-avatar-ptt";
 
-function encodePtt(action: "press" | "release") {
-  return new TextEncoder().encode(JSON.stringify({ v: 1, e: action }));
-}
-
-type Props = {
-  /** Wait until Ada is in the room before allowing PTT */
-  disabled?: boolean;
-};
-
-/** Phone-only UI: kiosk does not publish mic or PTT (see agent.py). */
-export function PushToTalkBar({ disabled = false }: Props) {
+export function PushToTalkBar({ disabled = false }: { disabled?: boolean }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
-  const [holding, setHolding] = useState(false);
-  const holdingRef = useRef(false);
-
-  const connected = connectionState === ConnectionState.Connected;
-  const canUseMic =
-    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
-
-  const sendPtt = useCallback(
-    async (action: "press" | "release") => {
-      if (!room?.localParticipant) return;
-      try {
-        await room.localParticipant.publishData(encodePtt(action), {
-          reliable: true,
-          topic: PTT_DATA_TOPIC,
-        });
-      } catch {
-        /* ignore */
-      }
+  const participants = useRemoteParticipants();
+  const [state, setState] = useState<"idle" | "preparing" | "listening" | "sending">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const agentIdentity = participants.find(isVoiceAgentParticipant)?.identity;
+  const controller = useMemo(() => createPushToTalk({
+    microphone: (enabled) => room.localParticipant.setMicrophoneEnabled(enabled, {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    }),
+    signal: async (action) => {
+      if (!agentIdentity) throw new Error("Ada disconnected. Wait for her to rejoin.");
+      await room.localParticipant.publishData(
+        new TextEncoder().encode(JSON.stringify({ v: 1, e: action })),
+        { reliable: true, topic: PTT_DATA_TOPIC, destinationIdentities: [agentIdentity] },
+      );
     },
-    [room]
-  );
-
-  const endPress = useCallback(async () => {
-    if (!holdingRef.current) return;
-    holdingRef.current = false;
-    setHolding(false);
-    try {
-      await room?.localParticipant?.setMicrophoneEnabled(false);
-    } catch {
-      /* ignore */
-    }
-    await sendPtt("release");
-  }, [room, sendPtt]);
-
-  const startPress = useCallback(async () => {
-    if (!connected || disabled || holdingRef.current || !room?.localParticipant) return;
-    if (typeof navigator !== "undefined" && !navigator.mediaDevices?.getUserMedia) {
-      return;
-    }
-    holdingRef.current = true;
-    setHolding(true);
-    await sendPtt("press");
-    try {
-      await room.localParticipant.setMicrophoneEnabled(true);
-    } catch {
-      holdingRef.current = false;
-      setHolding(false);
-    }
-  }, [connected, disabled, room, sendPtt]);
+    state: setState,
+    error: (err) => setError(err instanceof Error ? err.message : "Microphone failed. Check permission and reconnect."),
+  }), [room, agentIdentity]);
 
   useEffect(() => {
-    if (!holding) return;
-    const onUp = () => void endPress();
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    const stop = () => void controller.release();
+    const hide = () => { if (document.hidden) stop(); };
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
+    document.addEventListener("visibilitychange", hide);
     return () => {
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("blur", stop);
+      document.removeEventListener("visibilitychange", hide);
+      stop();
     };
-  }, [holding, endPress]);
+  }, [controller]);
 
-  const busy = !connected || disabled || !canUseMic;
+  const busy = disabled || connectionState !== ConnectionState.Connected || !agentIdentity ||
+    typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia;
+  const start = () => { if (!busy) { setError(null); void controller.press(); } };
+  const stop = () => void controller.release();
 
   return (
     <div className="ptt-bar">
-      <p className="ptt-hint">Hold to talk · release to transcribe &amp; get Ada&apos;s reply</p>
-      <button
-        type="button"
-        className={`ptt-button ${holding ? "ptt-button--active" : ""}`}
-        disabled={busy}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          void startPress();
+      <p className="ptt-hint" role="status">
+        {state === "preparing" ? "Allow microphone access, then hold again if you released."
+          : state === "listening" ? "Speak now. Release when finished."
+          : state === "sending" ? "Sending your turn to Ada..."
+          : "Hold to talk. Ada replies on the main screen."}
+      </p>
+      {error ? <p className="mic-only-err" role="alert">{error}</p> : null}
+      <button type="button" className={`ptt-button ${state === "listening" ? "ptt-button--active" : ""}`}
+        disabled={!!busy} aria-pressed={state === "listening"}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          start();
         }}
-        onPointerUp={(e) => {
-          e.preventDefault();
-          void endPress();
+        onPointerUp={stop} onPointerCancel={stop} onLostPointerCapture={stop}
+        onKeyDown={(event) => {
+          if ((event.key === " " || event.key === "Enter") && !event.repeat) { event.preventDefault(); start(); }
         }}
-        onContextMenu={(e) => e.preventDefault()}
-        aria-pressed={holding}
-      >
-        {holding ? "Listening…" : busy ? "Waiting…" : "Push to talk"}
+        onKeyUp={(event) => {
+          if (event.key === " " || event.key === "Enter") { event.preventDefault(); stop(); }
+        }}
+        onBlur={stop} onContextMenu={(event) => event.preventDefault()}>
+        {state === "listening" ? "Listening..." : state === "preparing" ? "Opening microphone..." : state === "sending" ? "Sending..." : busy ? "Waiting for Ada..." : "Push to talk"}
       </button>
     </div>
   );

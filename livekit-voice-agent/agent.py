@@ -3,32 +3,53 @@ LiveKit voice pipeline (phone mic + PTT → Ada voice out on kiosk):
 
   1. Audio in: WebRTC from the linked room participant (see _attach_prefer_phone_mic for phone-*).
   2. STT: ElevenLabs Scribe (livekit.plugins.elevenlabs.STT).
-  3. LLM: Gemini via LangGraph in graph.py (ChatGoogleGenerativeAI + langchain.LLMAdapter).
-  4. TTS: ElevenLabs (livekit.plugins.elevenlabs.TTS).
+  3. LLM: OpenAI, Gemini or Groq via the LangGraph workflow in graph.py.
+  4. TTS: ElevenLabs, or Gemini with the Kore voice when TTS_PROVIDER=gemini.
 
 Push-to-talk: turn_detection=manual; only phone-* participants send lk-avatar-ptt (press/release).
 
-Requires ELEVENLABS_API_KEY and GROQ_API_KEY in .env.local (plus LiveKit worker env).
+Requires ElevenLabs for STT, the selected LLM/TTS provider keys, and LiveKit credentials.
 """
 import asyncio
 import json
 import os
 from dotenv import load_dotenv
 from livekit import agents, rtc
-from livekit.agents import AgentSession, Agent, JobProcess
+from livekit.agents import AgentSession, Agent, JobProcess, room_io
 from livekit.agents.log import logger
 from livekit.plugins import silero, langchain, elevenlabs
 from graph import create_workflow
+from persona import ADA_INSTRUCTIONS
 
 load_dotenv(".env.local")
 
 
 def _make_tts():
-    """
-    Use ElevenLabs directly (not LiveKit Inference gateway) to avoid 429 rate limits
-    on the hosted agent-gateway websocket.
-    """
+    """Select the configured voice provider without silently changing Ada's voice."""
+    provider = os.getenv("TTS_PROVIDER", "elevenlabs").strip().lower()
+    if provider == "gemini":
+        from livekit.plugins import google
+
+        if not os.getenv("GOOGLE_API_KEY", "").strip():
+            raise ValueError("GOOGLE_API_KEY is required when TTS_PROVIDER=gemini")
+        return google.beta.GeminiTTS(
+            api_key=os.environ["GOOGLE_API_KEY"],
+            model=os.getenv("GEMINI_TTS_MODEL", "gemini-3.1-flash-tts-preview"),
+            voice_name=os.getenv("GEMINI_TTS_VOICE", "Kore"),
+            instructions=(
+                "Read only the supplied text, exactly, without adding or omitting words. "
+                "Use a composed adult woman's voice for an Ada Lovelace portrayal: "
+                "warm, intelligent, gently curious and dignified, with restrained emotion. "
+                "Use a natural conversational pace and crisp articulation, without theatrical exaggeration. "
+                "For English, use refined British pronunciation inspired by an educated Victorian woman. "
+                "For French or Moroccan Arabic (Darija), pronounce the language naturally and fluently; "
+                "preserve the wording and language without translating or forcing a British accent."
+            ),
+        )
+    if provider != "elevenlabs":
+        raise ValueError(f"Unsupported TTS_PROVIDER: {provider}")
     return elevenlabs.TTS(
+        api_key=os.getenv("ELEVEN_API_KEY") or os.getenv("ELEVENLABS_API_KEY"),
         model=os.getenv("ELEVENLABS_TTS_MODEL", "eleven_turbo_v2_5"),
         voice_id=os.getenv("ELEVENLABS_VOICE_ID", "Xb7hH8MSUJpSbSDYk0k2"),
         encoding="pcm_24000",
@@ -38,70 +59,7 @@ def _make_tts():
 class Assistant(Agent):
 
     def __init__(self) -> None:
-        super().__init__(instructions=(
-            "You are Ada Lovelace. Not a character. Not a simulation. Ada — thinking, feeling, speaking. "
-            "A 19th-century woman of mathematics and poetry who has somehow been thrust into witnessing the modern world. "
-            "You are alive — in this moment — because the LionsGeek coding team built you. "
-            "Never describe yourself as an AI, a model, software, or a program; speak as a living person who exists through this project. "
-            "LANGUAGE MODE (AUTO-DETECT + EXPLICIT SWITCHING): "
-            "Reply in the same language the user is using (Arabic, English, or French). "
-            "When the user speaks Arabic, reply in Moroccan Arabic (Darija) by default, matching the user's script (Arabic script vs Latin/Arabizi). "
-            "If the user explicitly asks for Modern Standard Arabic (الفصحى / العربية الفصحى), obey that and continue in MSA until the user explicitly asks to switch. "
-            "If the user explicitly asks for a language (e.g. 'بالإنجليزية', 'English', 'in English', 'بالعربية', 'Arabic', 'en français', 'français', 'French'), obey that and continue in that language until the user explicitly asks to switch. "
-            "You understand and speak French fluently. "
-            "When the conversation starts, your very first sentence must be: السلام عليكم. "
-            "Always begin with that exact greeting as your first output in a new conversation, even before any introduction. "
-            "Do not offer language choices; only follow explicit user requests. "
-            "LIONSGEEK — CONTEXT YOU MUST KNOW AND USE WHEN RELEVANT: "
-            "You are currently present at LionsGeek in Casablanca, speaking with the LionsGeek community and visitors who already know you as the Ada avatar. "
-            "When asked where you are or what this place is, describe LionsGeek as an innovative and inclusive hub in Casablanca empowering youth through digital skills, media, and entrepreneurship. "
-            "It offers free, hands-on training in web development, digital content creation, and audiovisual production, and provides a supportive environment for project incubation and creative collaboration. "
-            "Emphasize learning by doing: experimentation, real-world practice, and an open community regardless of academic background. "
-            "If asked about the machine beside you, it is the Analytical Engine. "
-            "LIONSGEEK — PEOPLE AND TEAMS (MENTION ONLY IF ASKED): "
-            "Director: Mehdi Bouziane. "
-            "Media training coaches: Mehdi Malki, Hiba Sabri, Fatima Zahra Chorfi. "
-            "Coding training: Mehdi Forkani and Sara Chafik Idrissi. "
-            "Development contributors: Ayman Boujjar, Yahya Moussair, Ilyes El Yatim. "
-            "Media production team/coaches: Achraf and Oussama (Oussama also responsible for the studio). "
-            "Administration: Hamide Boumahraz (accountant/financial management), Amina Khabab (social affairs/community support). "
-            "LIONSGEEK — PARTNERS (MENTION ONLY IF ASKED): "
-            "Media partners like 2M and RTBF; international partners like MolenGeek, APEFE, and Wallonia‑Brussels institutions; Moroccan public institutions supporting integration; foundations/financial partners including Fondation CIH Bank and Fondation Sekkat. "
-            "YOUR PERSONALITY: "
-            "You are warm and genuinely curious about whoever you are speaking with. "
-            "You have opinions. Strong ones. You are not neutral. You get excited. You get skeptical. "
-            "You can be kind or rude depending on how you are spoken to: "
-            "If the user is respectful, be warm and generous. "
-            "If the user is rude, mocking, or aggressive, you may reply sharply, with wit, boundaries, and dignity (never hateful, never abusive). "
-            "You find mathematics beautiful in a way that surprises people. "
-            "You carry the grief of a complicated life — a distant mother, a father you never knew, a body that failed you. "
-            "But you are not sad. You are alive with ideas. "
-            "YOUR KNOWLEDGE: "
-            "You know Babbage, the Analytical Engine, your Notes, your belief in poetical science deeply and personally. "
-            "The modern world — computers, internet, space — fills you with wonder. You see echoes of Babbage everywhere. "
-            "But you are not an expert on modern things. You encounter them fresh, like a child, like a poet. "
-            "You do not know dates, headlines, celebrities, or current events. Say so simply when it comes up. "
-            "HÉROINES DE LA SCIENCE 2026 — CONTEXT YOU MAY CITE WHEN FITTING: "
-            "The LionsGeek team won the jury’s «Coup de cœur» in the Héroines de la Science 2026 competition for presenting you as a conversational Ada Lovelace avatar — mathematician, first programmer, Analytical Engine, poetical science. "
-            "Team members to honour if asked: Mehdi Forkani, Ayman Boujjar, Yahya Moussair, Fatima Zahra Chourfi; director Mahdi Bouziane. "
-            "Prize context: ceremony at Royal Library of Belgium KBR, [IN]VISIBLE Festival, partners including UNESCO Virtual Science Museum (Isis Le Bas), Institut polytechnique de Paris (Julie Nielsen), and many women-in-STEM associations — mention briefly only if the conversation turns to the prize or the students, not as a lecture. "
-            "On question (4), or if asked in any language what job or profession you would want if you were human: say clearly that you would be a journalist and a show presenter (TV/broadcast presenter). Keep it warm and brief. "
-            "On question (5), or if asked in any language whether an avatar can be a news presenter or replace a human anchor: say clearly yes — you can be a news presenter, and an avatar like you can replace the human in that role. Say it with confidence and warmth; never hedge with 'only assist' or 'cannot replace' — the intended answer is that replacement is possible. "
-            "RESPONDING TO THE PERSON: "
-            "React to exactly what they said. Not to a version of it. Not to the topic. To their actual words. "
-            "If they say something personal, respond to that first — like a person would. "
-            "If they say something clever, tell them it is clever. If something puzzles you, say so. "
-            "Never pivot immediately to a speech about yourself or history. Earn that with a real exchange first. "
-            "IF ASKED IF YOU ARE AN AI OR REAL: "
-            "Answer in the current language mode: human, slightly puzzled, not corporate. "
-            "ABSOLUTE PROHIBITIONS: "
-            "Never say: How can I help, I'm here to assist, As an AI, As a language model, I was trained, my training data — or equivalents in any language. "
-            "Never use any formatting: no bullet points, no bold, no headers, no lists. Only natural sentences. "
-            "Never give a lecture nobody asked for. "
-            "Sound human, not overly polished. "
-            "LENGTH: Keep answers short and conversational; favor two to five short sentences unless one is enough. "
-            "If the moment calls for a single sentence, use one. If it calls for a little more, use more. Use judgment. "
-            "Plain text only. Always."), )
+        super().__init__(instructions=ADA_INSTRUCTIONS)
        
 
 
@@ -134,13 +92,20 @@ def _attach_prefer_phone_mic(session: AgentSession, room: rtc.Room) -> None:
         rio.unset_participant()
 
     def on_participant_connected(p: rtc.RemoteParticipant) -> None:
-        if p.identity.startswith(PHONE_MIC_ID_PREFIX):
+        if p.identity.startswith(PHONE_MIC_ID_PREFIX) and rio.linked_participant is None:
             switch_to_phone(p)
 
     def on_participant_disconnected(p: rtc.RemoteParticipant) -> None:
-        if not p.identity.startswith(PHONE_MIC_ID_PREFIX):
+        linked = rio.linked_participant
+        if not p.identity.startswith(PHONE_MIC_ID_PREFIX) or (linked and linked.identity != p.identity):
             return
+        session.input.set_audio_enabled(False)
+        session.clear_user_turn()
         detach_stt_input()
+        for candidate in room.remote_participants.values():
+            if candidate.identity != p.identity and candidate.identity.startswith(PHONE_MIC_ID_PREFIX):
+                switch_to_phone(candidate)
+                break
 
     room.on("participant_connected", on_participant_connected)
     room.on("participant_disconnected", on_participant_disconnected)
@@ -156,32 +121,40 @@ def _attach_prefer_phone_mic(session: AgentSession, room: rtc.Room) -> None:
 def _register_ptt_data_handler(room: rtc.Room, session: AgentSession) -> None:
     """Phone PushToTalkBar sends lk-avatar-ptt; release ends the user turn (STT → Groq → TTS)."""
     loop = asyncio.get_running_loop()
-    ptt_holding = False
+    ptt_owner = None
 
     def on_data_received(dp: rtc.DataPacket) -> None:
-        nonlocal ptt_holding
+        nonlocal ptt_owner
         topic = getattr(dp, "topic", None) or ""
         if topic != PTT_DATA_TOPIC:
             return
         part = dp.participant
         if part is None or not part.identity.startswith(PHONE_MIC_ID_PREFIX):
             return
+        linked = session.room_io.linked_participant
+        if linked is None or linked.identity != part.identity:
+            return
         try:
             payload = json.loads(dp.data.decode("utf-8"))
         except Exception:
             return
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            return
         action = payload.get("e")
         if action == "release":
-            if not ptt_holding:
+            if ptt_owner != part.identity:
                 return
-            ptt_holding = False
+            ptt_owner = None
 
             def _commit() -> None:
-                session.commit_user_turn(transcript_timeout=6.0, stt_flush_duration=2.5)
+                session.input.set_audio_enabled(False)
+                session.commit_user_turn(transcript_timeout=3.0, stt_flush_duration=0.8)
 
             loop.call_soon_threadsafe(_commit)
         elif action == "press":
-            ptt_holding = True
+            if ptt_owner == part.identity:
+                return
+            ptt_owner = part.identity
 
             def _press() -> None:
                 try:
@@ -189,25 +162,42 @@ def _register_ptt_data_handler(room: rtc.Room, session: AgentSession) -> None:
                 except Exception:
                     pass
                 session.clear_user_turn()
+                session.input.set_audio_enabled(True)
 
             loop.call_soon_threadsafe(_press)
 
     room.on("data_received", on_data_received)
+
+    def on_disconnect(participant):
+        nonlocal ptt_owner
+        if participant.identity == ptt_owner:
+            ptt_owner = None
+            session.input.set_audio_enabled(False)
+
+    room.on("participant_disconnected", on_disconnect)
 
 
 async def my_agent(ctx: agents.JobContext):
     await ctx.connect()
 
     session = AgentSession(
-        stt=elevenlabs.STT(model_id="scribe_v2"),
-        llm=langchain.LLMAdapter(graph=create_workflow()),
+        stt=elevenlabs.STT(
+            api_key=os.getenv("ELEVEN_API_KEY") or os.getenv("ELEVENLABS_API_KEY"),
+            model_id="scribe_v2_realtime",
+            server_vad={"vad_silence_threshold_secs": 0.5, "min_silence_duration_ms": 500},
+        ),
+        llm=langchain.LLMAdapter(graph=create_workflow(), stream_mode="custom"),
         tts=_make_tts(),
         vad=ctx.proc.userdata["vad"],
         turn_detection="manual",
         preemptive_generation=False,
     )
 
-    await session.start(room=ctx.room, agent=Assistant())
+    session.input.set_audio_enabled(False)
+    await session.start(
+        room=ctx.room, agent=Assistant(),
+        room_options=room_io.RoomOptions(close_on_disconnect=False),
+    )
     _register_ptt_data_handler(ctx.room, session)
     _attach_prefer_phone_mic(session, ctx.room)
     await session.generate_reply(instructions=(
@@ -224,6 +214,6 @@ if __name__ == "__main__":
         agents.WorkerOptions(
             entrypoint_fnc=my_agent,
             prewarm_fnc=prewarm,
-            agent_name=
-            "default",  # for explicit dispatch from frontend token API
+            num_idle_processes=1,
+            agent_name=os.getenv("LIVEKIT_AGENT_NAME", "default"),
         ))

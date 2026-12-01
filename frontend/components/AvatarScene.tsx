@@ -1,21 +1,19 @@
 "use client";
 
 import { useRef, useEffect, useState, useMemo, Suspense, Component } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
-import { useGLTF, useFBX, useAnimations, Environment, ContactShadows, OrbitControls, Sparkles } from "@react-three/drei";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { useGLTF, useFBX, useAnimations, useProgress, Environment, ContactShadows, OrbitControls, Sparkles } from "@react-three/drei";
 import { EffectComposer, Bloom, Vignette } from "@react-three/postprocessing";
 import * as THREE from "three";
 import type { Group } from "three";
 import type { AudioBands } from "./useRemoteAudioLevel";
 import type { LipSyncState } from "./useLipSync";
+import { damp, articulationLevel } from "@/lib/speechMotion";
 
 const AVATAR_PATH = "/avatars/avtarr.glb";
 const ENVIRONMENT_PATH = "/environments/silent_hill-library.glb";
 const SITTING_ANIM_PATH = "/animations/sitting.fbx";
 const ENGINE_PATH = "/environments/analytical_engine.glb";
-const BRASS_MACHINE_PATH = "/environments/brass_machine.glb";
-const LOOM_PATH = "/environments/mechanical_loom.glb";
-const ADA_CADRE_PATH = "/environments/ada_cadre.glb";
 
 /** Chair behind the desk (deeper −Z than the desktop). Tune if you change env/avatar. */
 const AVATAR_WORLD = {
@@ -28,9 +26,6 @@ const AVATAR_SHADOW_FLOOR_Y = -1.19;
 useGLTF.preload(ENVIRONMENT_PATH);
 useGLTF.preload(AVATAR_PATH);
 useGLTF.preload(ENGINE_PATH);
-useGLTF.preload(BRASS_MACHINE_PATH);
-useGLTF.preload(LOOM_PATH);
-useGLTF.preload(ADA_CADRE_PATH);
 
 function useAvatarAvailable(): boolean | null {
   const [available, setAvailable] = useState<boolean | null>(null);
@@ -204,6 +199,64 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
   const sceneRef = useRef(gltf.scene);
   const scene = sceneRef.current;
 
+  useEffect(() => {
+    scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      object.castShadow = true;
+      object.receiveShadow = true;
+      if (Array.isArray(object.material)) return;
+      const material = object.material;
+      if (!(material instanceof THREE.MeshStandardMaterial) || material instanceof THREE.MeshPhysicalMaterial) return;
+      const name = material.name.toLowerCase();
+      for (const tex of [material.map, material.normalMap, material.roughnessMap]) {
+        if (tex) tex.anisotropy = 8;
+      }
+
+      // Physical material adds sheen/specular control for skin and fabric.
+      const physical = new THREE.MeshPhysicalMaterial();
+      THREE.MeshStandardMaterial.prototype.copy.call(physical, material);
+      physical.envMapIntensity = 0.55;
+
+      if (name === "head" || name === "body") {
+        physical.roughness = 0.52;
+        physical.metalness = 0;
+        physical.specularIntensity = 0.45;
+        physical.sheen = 0.35;
+        physical.sheenRoughness = 0.6;
+        physical.sheenColor = new THREE.Color("#ff9e80"); // warm subsurface-like rim
+      } else if (name === "eyes") {
+        physical.roughness = 0.05;
+        physical.clearcoat = 1;
+        physical.clearcoatRoughness = 0.03;
+      } else if (name.includes("hair")) {
+        physical.roughness = 0.6;
+        physical.sheen = 0.5;
+        physical.sheenRoughness = 0.35;
+        physical.sheenColor = new THREE.Color("#c8a27a");
+        physical.alphaTest = 0.4;
+      } else if (name.includes("look")) {
+        // Outfit: recolor to orange while keeping the texture's fabric shading.
+        physical.roughness = 0.85;
+        physical.metalness = 0;
+        physical.sheen = 0.8;
+        physical.sheenRoughness = 0.5;
+        physical.sheenColor = new THREE.Color("#ffb070");
+        physical.onBeforeCompile = (shader) => {
+          shader.fragmentShader = shader.fragmentShader.replace(
+            "#include <map_fragment>",
+            `#include <map_fragment>
+            float clothLum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+            diffuseColor.rgb = vec3(0.93, 0.27, 0.03) * clamp(clothLum * 2.2 + 0.35, 0.0, 1.25);`
+          );
+        };
+        physical.customProgramCacheKey = () => "orange-outfit";
+      }
+
+      object.material = physical;
+      material.dispose();
+    });
+  }, [scene]);
+
   const sittingFbx = useFBX(SITTING_ANIM_PATH);
 
   // Stable clip list: new [] every render was resetting drei's mixer → T-pose
@@ -242,20 +295,10 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
 
   // Head gesture: only when connected; once per 60s — look right → look down → back left → center
   const headBoneRef = useRef<THREE.Object3D | null>(null);
-  const CYCLE_DURATION = 6;
-  const COOLDOWN_SEC = 60;
-  const lastCycleEndTimeRef = useRef(-60);
-  const cyclePhaseTimeRef = useRef(0);
   const wobbleQuatRef = useRef(new THREE.Quaternion());
   const wobbleEulerRef = useRef(new THREE.Euler(0, 0, 0, "YXZ"));
   const totalTimeRef = useRef(0);
-
-  useEffect(() => {
-    if (!isConnected) {
-      lastCycleEndTimeRef.current = -COOLDOWN_SEC;
-      cyclePhaseTimeRef.current = 0;
-    }
-  }, [isConnected]);
+  const speakingWeightRef = useRef(0);
 
   useEffect(() => {
     headBoneRef.current = null;
@@ -263,7 +306,7 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
       const o = obj as THREE.Bone;
       const isBone = o.isBone === true || (obj as any).type === "Bone";
       if (!isBone) return;
-      if (obj.name.toLowerCase().includes("head")) {
+      if (/^(head|mixamorig:?head)$/i.test(obj.name)) {
         headBoneRef.current = obj;
       }
     });
@@ -275,6 +318,18 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
   const smoothSib = useRef(0);
   const smoothFric = useRef(0);
   const currentWeights = useRef<Record<string, number>>({});
+  const morphBindings = useMemo(() => {
+    const bindings: { influences: number[]; name: string; index: number }[] = [];
+    scene.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.morphTargetInfluences || !mesh.morphTargetDictionary) return;
+      for (const name of MORPH_LIST) {
+        const index = mesh.morphTargetDictionary[name];
+        if (index !== undefined) bindings.push({ influences: mesh.morphTargetInfluences, name, index });
+      }
+    });
+    return bindings;
+  }, [scene]);
 
   // Blink: every ~2–5s, quick close/open (eyesClosed or eyeBlink L+R)
   const lifeTimeRef = useRef(0);
@@ -291,7 +346,7 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
   const SMILE_FADE_IN = 0.25;
   const SMILE_HOLD = 0.8;
   const SMILE_FADE_OUT = 0.25;
-  const SMILE_AMOUNT = 0.22;
+  const SMILE_AMOUNT = 0.1;
 
   useEffect(() => {
     if (!actions || !mixer) return;
@@ -310,6 +365,18 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
     }
   }, [actions, mixer]);
 
+  // Remove last frame's additive pose before the sitting mixer updates the rig.
+  // This prevents head rotation accumulating when a clip has no head track.
+  useFrame(() => {
+    headBoneRef.current?.quaternion.multiply(wobbleQuatRef.current.invert());
+    wobbleQuatRef.current.identity();
+  }, -1);
+
+  useEffect(() => () => {
+    headBoneRef.current?.quaternion.multiply(wobbleQuatRef.current.invert());
+    wobbleQuatRef.current.identity();
+  }, []);
+
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.05);
     const bands = bandsRef?.current ?? { volume: 0, f1: 0, f2: 0, sibilant: 0, fricative: 0, prevVolume: 0 };
@@ -323,16 +390,11 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
     const textActive = ls?.active ?? false;
 
     const rawVol = bands.volume;
-    const fastAtk = 28 * dt;
-    const medAtk = 22 * dt;
-    const fastRel = 14 * dt;
-    const medRel = 9 * dt;
-
-    smoothVol.current += (rawVol - smoothVol.current) * (rawVol > smoothVol.current ? fastAtk : fastRel);
-    smoothF1.current += (bands.f1 - smoothF1.current) * (bands.f1 > smoothF1.current ? fastAtk : fastRel);
-    smoothF2.current += (bands.f2 - smoothF2.current) * (bands.f2 > smoothF2.current ? medAtk : medRel);
-    smoothSib.current += (bands.sibilant - smoothSib.current) * (bands.sibilant > smoothSib.current ? fastAtk : medRel);
-    smoothFric.current += (bands.fricative - smoothFric.current) * (bands.fricative > smoothFric.current ? fastAtk : medRel);
+    smoothVol.current = damp(smoothVol.current, rawVol, rawVol > smoothVol.current ? 24 : 16, dt);
+    smoothF1.current = damp(smoothF1.current, bands.f1, 22, dt);
+    smoothF2.current = damp(smoothF2.current, bands.f2, 20, dt);
+    smoothSib.current = damp(smoothSib.current, bands.sibilant, 22, dt);
+    smoothFric.current = damp(smoothFric.current, bands.fricative, 20, dt);
 
     if (smoothVol.current < 0.002) smoothVol.current = 0;
 
@@ -351,10 +413,10 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
       const vol = smoothVol.current;
       const f1 = smoothF1.current;
       const f2 = smoothF2.current;
-      const speakGate = Math.min(1, Math.max(0, (vol - 0.01) * 4));
+      const speakGate = articulationLevel(vol);
 
       if (speakGate > 0) {
-        const intensity = Math.min(1, vol * 1.4) * speakGate;
+        const intensity = Math.min(1, vol * 4) * speakGate;
 
         const jaw = Math.min(1, f1 * 2.0) * intensity;
         target.jawOpen = jaw * 0.26;
@@ -460,33 +522,35 @@ function AvatarModel({ bandsRef, lipSyncRef, consumeVisemes, isConnected = false
 
     // ── Step 3: Smooth towards target weights ──
     for (const name of MORPH_LIST) {
-      const tv = target[name] || 0;
+      const tv = THREE.MathUtils.clamp(target[name] || 0, 0, 1);
       const cur = cw[name] || 0;
       const isJaw = name.includes("jaw") || name === "mouthOpen" || name.includes("LowerDown");
       const atkSpd = isJaw ? 24 : 18;
       const relSpd = isJaw ? 12 : 9;
       const speed = tv > cur ? atkSpd : relSpd;
-      cw[name] = cur + (tv - cur) * speed * dt;
+      cw[name] = damp(cur, tv, speed, dt);
       if (cw[name] < 0.0003) cw[name] = 0;
     }
 
     // ── Step 4: Apply to mesh morph targets ──
-    scene.traverse((obj: any) => {
-      if (!obj.isMesh || !obj.morphTargetInfluences || !obj.morphTargetDictionary) return;
-      const dict = obj.morphTargetDictionary as Record<string, number>;
-      const influences = obj.morphTargetInfluences as number[];
-      for (const name of MORPH_LIST) {
-        const i = dict[name];
-        if (typeof i === "number") {
-          influences[i] = cw[name] || 0;
-        }
-      }
-    });
+    for (const binding of morphBindings) {
+      binding.influences[binding.index] = cw[binding.name] || 0;
+    }
 
-    // ── Step 5: (disabled) Head gesture ──
-    // The previous head wobble sometimes pushed the head into unnatural poses.
-    // For now we rely entirely on the sitting animation so the head stays neutral and stable.
-    return;
+    // Small additive speech gestures, restored before the next mixer update.
+    totalTimeRef.current += dt;
+    const time = totalTimeRef.current;
+    const speech = isConnected ? articulationLevel(smoothVol.current) : 0;
+    speakingWeightRef.current = damp(speakingWeightRef.current, speech, 5, dt);
+    const weight = speakingWeightRef.current;
+    wobbleEulerRef.current.set(
+      weight * (Math.sin(time * 2.3) * 0.014 + Math.sin(time * 4.1) * 0.005),
+      weight * Math.sin(time * 1.1) * 0.018,
+      weight * Math.sin(time * 1.7) * 0.008,
+      "YXZ",
+    );
+    wobbleQuatRef.current.setFromEuler(wobbleEulerRef.current);
+    headBoneRef.current?.quaternion.multiply(wobbleQuatRef.current);
   });
 
   return (
@@ -610,6 +674,7 @@ function AnalyticalEngine() {
   const ready = useRef(false);
   const [engineScale, setEngineScale] = useState<number | null>(null);
   const [engineCenter, setEngineCenter] = useState<THREE.Vector3 | null>(null);
+  const [engineHeight, setEngineHeight] = useState(0);
 
   useEffect(() => {
     if (!scene || ready.current) return;
@@ -636,6 +701,7 @@ function AnalyticalEngine() {
     console.info("[Engine] raw size:", size, "center:", center, "scale:", s);
     setEngineScale(s);
     setEngineCenter(center);
+    setEngineHeight(size.y * s);
   }, [scene]);
 
   if (!scene || engineScale === null || !engineCenter) return null;
@@ -644,7 +710,7 @@ function AnalyticalEngine() {
   return (
     <group
       ref={groupRef}
-      position={[-0.4, 1.2, -1.6]}
+      position={[1.4, -1.03 + engineHeight / 2, -2.35]}
       scale={engineScale}
     >
       <primitive object={scene} position={[-engineCenter.x, -engineCenter.y, -engineCenter.z]} />
@@ -654,147 +720,111 @@ function AnalyticalEngine() {
 
 // ─── Brass Machine (floor prop, right side) ───────────────────────────
 
-function BrassMachine() {
-  const { scene } = useGLTF(BRASS_MACHINE_PATH);
-  const groupRef = useRef<Group>(null);
-  const ready = useRef(false);
-  const [machineScale, setMachineScale] = useState<number | null>(null);
-  const [machineCenter, setMachineCenter] = useState<THREE.Vector3 | null>(null);
+type CameraView = "desk" | "closeup" | "portrait" | "study";
 
-  useEffect(() => {
-    if (!scene || ready.current) return;
-    ready.current = true;
+// Measured world position of the seated avatar's face (Head bone ≈ [-1.93, 1.80, -3.27]).
+const HEAD_TARGET: [number, number, number] = [-1.9, 1.5, -3.1];
 
-    scene.traverse((obj: THREE.Object3D) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const m = obj as THREE.Mesh;
-        m.castShadow = true;
-        m.receiveShadow = true;
-      }
-    });
-
-    scene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(scene);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const s = 2.8 / maxDim;
-    console.info("[BrassMachine] raw size:", size, "center:", center, "scale:", s);
-    setMachineScale(s);
-    setMachineCenter(center);
-  }, [scene]);
-
-  if (!scene || machineScale === null || !machineCenter) return null;
-
-  // Place on the ground to the right
-  return (
-    <group
-      ref={groupRef}
-      position={[1.5, -0.2, -1.5]}
-      scale={machineScale}
-    >
-      <primitive object={scene} position={[-machineCenter.x, -machineCenter.y, -machineCenter.z]} />
-    </group>
-  );
+function getCameraShot(view: CameraView, narrow: boolean) {
+  if (view === "desk") {
+    // Facing her across the desk: head near the top third, desktop in the lower half.
+    // Room walls sit just behind z≈3, so height + wider lens give distance instead of backing up.
+    return {
+      position: new THREE.Vector3(narrow ? -0.7 : -0.45, 2.55, narrow ? 2.9 : 2.7),
+      target: new THREE.Vector3(-1.65, 0.45, -2.9),
+      fov: narrow ? 62 : 52,
+    };
+  }
+  if (view === "closeup") {
+    const yaw = AVATAR_WORLD.rotation[1];
+    const dist = narrow ? 3.6 : 2.8;
+    return {
+      position: new THREE.Vector3(HEAD_TARGET[0] + Math.sin(yaw) * dist + 0.25, HEAD_TARGET[1] + 0.35, HEAD_TARGET[2] + Math.cos(yaw) * dist),
+      target: new THREE.Vector3(...HEAD_TARGET),
+    };
+  }
+  if (view === "portrait") {
+    return {
+      position: new THREE.Vector3(narrow ? -0.8 : -0.25, 1.6, narrow ? 4.6 : 2.5),
+      target: new THREE.Vector3(-1.5, 0.8, -2.9),
+    };
+  }
+  return {
+    position: new THREE.Vector3(0.3, 2.4, narrow ? 8.5 : 5.4),
+    target: new THREE.Vector3(-0.6, 0.35, -2.2),
+  };
 }
 
-// ─── Mechanical Loom (floor prop, next to brass machine) ──────────────
+function StudyCamera({ view, isConnected }: { view: CameraView; isConnected: boolean }) {
+  const { camera, size } = useThree();
+  const narrow = size.width < 760;
+  const controlsRef = useRef<React.ElementRef<typeof OrbitControls>>(null);
+  const shot = useMemo(() => getCameraShot(view, narrow), [view, narrow]);
+  const transitioning = useRef(true);
+  const baseFov = useRef((camera as THREE.PerspectiveCamera).fov);
 
-function MechanicalLoom() {
-  const { scene } = useGLTF(LOOM_PATH);
-  const groupRef = useRef<Group>(null);
-  const ready = useRef(false);
-  const [loomScale, setLoomScale] = useState<number | null>(null);
-  const [loomCenter, setLoomCenter] = useState<THREE.Vector3 | null>(null);
+  useEffect(() => { transitioning.current = true; }, [shot]);
 
-  useEffect(() => {
-    if (!scene || ready.current) return;
-    ready.current = true;
+  useFrame((_, delta) => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    // Smooth eased glide to the selected shot; user regains control once it lands.
+    if (transitioning.current) {
+      const k = 1 - Math.exp(-delta * 2.6);
+      camera.position.lerp(shot.position, k);
+      controls.target.lerp(shot.target, k);
+      if (camera.position.distanceTo(shot.position) < 0.01) transitioning.current = false;
+      controls.update();
+    }
+    // Slow cinematic push-in while in a conversation.
+    const persp = camera as THREE.PerspectiveCamera;
+    const goalFov = ((shot as { fov?: number }).fov ?? baseFov.current) - (isConnected ? 5 : 0);
+    if (Math.abs(persp.fov - goalFov) > 0.01) {
+      persp.fov += (goalFov - persp.fov) * (1 - Math.exp(-delta * 0.8));
+      persp.updateProjectionMatrix();
+    }
+  });
 
-    scene.traverse((obj: THREE.Object3D) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const m = obj as THREE.Mesh;
-        m.castShadow = true;
-        m.receiveShadow = true;
-      }
-    });
-
-    scene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(scene);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const s = 2 / maxDim;
-    console.info("[MechanicalLoom] raw size:", size, "center:", center, "scale:", s);
-    setLoomScale(s);
-    setLoomCenter(center);
-  }, [scene]);
-
-  if (!scene || loomScale === null || !loomCenter) return null;
-
-  return (
-    <group
-      ref={groupRef}
-      position={[3, -0.2, -1.5]}
-      scale={loomScale}
-    >
-      <primitive object={scene} position={[-loomCenter.x, -loomCenter.y, -loomCenter.z]} />
-    </group>
-  );
+  return <OrbitControls ref={controlsRef} makeDefault target={shot.target} enableDamping dampingFactor={0.09}
+    onStart={() => { transitioning.current = false; }}
+    enablePan={false} minDistance={view === "closeup" ? 1.2 : 3.5} maxDistance={11}
+    minPolarAngle={Math.PI * 0.28} maxPolarAngle={Math.PI * 0.54}
+    minAzimuthAngle={-0.55} maxAzimuthAngle={0.65}
+    rotateSpeed={0.35} zoomSpeed={0.55} />;
 }
 
-// ─── Ada Cadre (floor prop) ───────────────────────────────────────────
-
-function AdaCadre() {
-  const { scene } = useGLTF(ADA_CADRE_PATH);
-  const groupRef = useRef<Group>(null);
-  const ready = useRef(false);
-  const [cadreScale, setCadreScale] = useState<number | null>(null);
-  const [cadreCenter, setCadreCenter] = useState<THREE.Vector3 | null>(null);
-
-  useEffect(() => {
-    if (!scene || ready.current) return;
-    ready.current = true;
-
-    scene.traverse((obj: THREE.Object3D) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const m = obj as THREE.Mesh;
-        m.castShadow = true;
-        m.receiveShadow = true;
-      }
-    });
-
-    scene.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(scene);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const s = 1.5 / maxDim;
-    console.info("[AdaCadre] raw size:", size, "center:", center, "scale:", s);
-    setCadreScale(s);
-    setCadreCenter(center);
-  }, [scene]);
-
-  if (!scene || cadreScale === null || !cadreCenter) return null;
-
-  return (
-    <group
-      ref={groupRef}
-      position={[4.1, 1.9, -4.9]}
-      scale={cadreScale}
-    >
-      <primitive object={scene} position={[-cadreCenter.x, -cadreCenter.y, -cadreCenter.z]} />
+function StudyDetails() {
+  return <>
+    <group position={[-3.65, -1.18, -2.3]}>
+      <mesh castShadow position={[0, 0.05, 0]}>
+        <cylinderGeometry args={[0.29, 0.34, 0.1, 40]} />
+        <meshStandardMaterial color="#49341d" metalness={0.75} roughness={0.32} />
+      </mesh>
+      <mesh castShadow position={[0, 1.1, 0]}>
+        <cylinderGeometry args={[0.026, 0.04, 2.1, 16]} />
+        <meshStandardMaterial color="#947044" metalness={0.8} roughness={0.3} />
+      </mesh>
+      <mesh castShadow position={[0, 2.22, 0]}>
+        <cylinderGeometry args={[0.23, 0.49, 0.52, 48, 1, true]} />
+        <meshStandardMaterial color="#e5c69a" side={THREE.DoubleSide} roughness={0.86}
+          emissive="#b07836" emissiveIntensity={0.2} />
+      </mesh>
+      <mesh position={[0, 2.05, 0]}>
+        <sphereGeometry args={[0.08, 16, 12]} />
+        <meshStandardMaterial color="#fff1cf" emissive="#ffd49a" emissiveIntensity={2} />
+      </mesh>
+      <pointLight position={[0, 2.05, 0]} color="#ffc886" intensity={3.5} distance={7} decay={2} />
     </group>
-  );
+    <mesh receiveShadow position={[1.4, -1.115, -2.35]}>
+      <cylinderGeometry args={[1.12, 1.16, 0.17, 64]} />
+      <meshStandardMaterial color="#292421" roughness={0.72} metalness={0.12} />
+    </mesh>
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[1.4, -1.025, -2.35]}>
+      <ringGeometry args={[1.06, 1.085, 64]} />
+      <meshStandardMaterial color="#b58b52" metalness={0.75} roughness={0.35} />
+    </mesh>
+  </>;
 }
-
-// ─── Main Scene ───────────────────────────────────────────────────────
 
 export function AvatarScene({
   volume,
@@ -813,22 +843,25 @@ export function AvatarScene({
 }) {
   const avatarAvailable = useAvatarAvailable();
   const showGlb = !useFallback && avatarAvailable === true;
+  const [view, setView] = useState<CameraView>("desk");
+  const { active: loading, progress } = useProgress();
 
   return (
     <div className="canvas-wrap" style={{ position: "absolute", inset: 0 }}>
       <Canvas
         shadows
-        camera={{ position: [0, 3, 4], fov: 50 }}
+        camera={{ position: [-0.25, 1.6, 2.5], fov: 42, near: 0.1, far: 60 }}
+        dpr={[1, 2]}
         gl={{
           antialias: true,
           alpha: false,
           powerPreference: "high-performance",
           failIfMajorPerformanceCaveat: false,
           toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.3,
+          toneMappingExposure: 1.05,
         }}
         onCreated={({ gl }) => {
-          gl.setClearColor(0x2a2420, 1);
+          gl.setClearColor(0x171c1b, 1);
           gl.shadowMap.enabled = true;
           gl.shadowMap.type = THREE.PCFSoftShadowMap;
           const canvas = gl.domElement;
@@ -842,13 +875,15 @@ export function AvatarScene({
         }}
       >
         {/* ─── Lighting ─── */}
-        <ambientLight intensity={0.7} color="#E8DCC8" />
+        <fog attach="fog" args={["#202522", 12, 25]} />
+        <hemisphereLight intensity={0.55} color="#e3e8ed" groundColor="#4c3629" />
+        <ambientLight intensity={0.22} color="#E8DCC8" />
 
         {/* Key light from upper-left */}
         <directionalLight
-          position={[-3, 4, 2]}
-          intensity={1.4}
-          color="#F5ECD8"
+          position={[-3.5, 3.7, 2.5]}
+          intensity={2.1}
+          color="#fff0dc"
           castShadow
           shadow-mapSize-width={2048}
           shadow-mapSize-height={2048}
@@ -861,7 +896,8 @@ export function AvatarScene({
         />
 
         {/* Fill light */}
-        <directionalLight position={[2, 3, 1]} intensity={0.4} color="#E8DCC0" />
+        <directionalLight position={[3, 2.5, 0]} intensity={0.65} color="#bdd1df" />
+        <directionalLight position={[-2.5, 3, -5]} intensity={1.6} color="#eac28c" />
 
         {/* Warm overhead */}
         <pointLight position={[0, 3, -1]} intensity={0.5} color="#E8D8C0" decay={2} distance={12} />
@@ -870,48 +906,19 @@ export function AvatarScene({
         <pointLight position={[0, -0.5, 0]} intensity={0.15} color="#A08060" decay={2} distance={5} />
 
         {/* Camera controls — inside the library looking at avatar */}
-        <OrbitControls
-          target={[-0.28, 0.25, -1.46]}
-          enableDamping
-          dampingFactor={0.12}
-          minDistance={1.5}
-          maxDistance={8}
-          minPolarAngle={Math.PI * 0.15}
-          maxPolarAngle={Math.PI * 0.6}
-          minAzimuthAngle={-Math.PI * 0.6}
-          maxAzimuthAngle={Math.PI * 0.6}
-          enablePan
-          panSpeed={0.5}
-          rotateSpeed={0.6}
-          zoomSpeed={0.8}
-        />
+        <StudyCamera view={view} isConnected={isConnected} />
 
-        {/* IBL reflections */}
-        <Environment preset="apartment" />
+        {/* IBL reflections — local HDR (CDN preset often fails: Failed to fetch lebombo_1k.hdr) */}
+        <Environment files="/hdri/lebombo_1k.hdr" />
 
         {/* GLB Library Environment */}
         <Suspense fallback={null}>
           <EnvironmentModel />
         </Suspense>
 
-        {/* Babbage's Analytical Engine on the desk */}
-        {/* <Suspense fallback={null}>
+        <StudyDetails />
+        <Suspense fallback={null}>
           <AnalyticalEngine />
-        </Suspense> */}
-
-        {/* Brass Machine on the floor, right side */}
-        <Suspense fallback={null}>
-          <BrassMachine />
-        </Suspense>
-
-        {/* Mechanical Loom, next to brass machine */}
-        <Suspense fallback={null}>
-          <MechanicalLoom />
-        </Suspense>
-
-        {/* Ada Cadre */}
-        <Suspense fallback={null}>
-          <AdaCadre />
         </Suspense>
 
         {/* Avatar */}
@@ -927,11 +934,11 @@ export function AvatarScene({
 
         {/* Dust motes */}
         <Sparkles
-          count={50}
+          count={28}
           scale={[6, 4, 6]}
           size={1}
           speed={0.1}
-          opacity={0.07}
+          opacity={0.1}
           color="#E8D8C0"
           position={[0, 1, 0]}
         />
@@ -943,7 +950,8 @@ export function AvatarScene({
             AVATAR_SHADOW_FLOOR_Y,
             AVATAR_WORLD.position[2] - 0.22,
           ]}
-          opacity={0.5}
+          opacity={0.42}
+          resolution={256}
           scale={10}
           blur={2.5}
           far={4}
@@ -952,14 +960,25 @@ export function AvatarScene({
         {/* Post-processing */}
         <EffectComposer>
           <Bloom
-            luminanceThreshold={0.55}
+            luminanceThreshold={1.1}
             luminanceSmoothing={0.9}
-            intensity={0.2}
+            intensity={0.12}
             mipmapBlur
           />
-          <Vignette offset={0.3} darkness={0.45} />
+          <Vignette offset={0.25} darkness={0.48} />
         </EffectComposer>
       </Canvas>
+      {loading ? <div className="scene-loading" role="status">
+        <span className="scene-loading-label">Opening the study</span>
+        <span className="scene-loading-track"><span style={{ width: `${progress}%` }} /></span>
+        <span className="scene-loading-progress">{Math.round(progress)}%</span>
+      </div> : null}
+      <div className="scene-views" role="group" aria-label="Camera view">
+        <button type="button" aria-pressed={view === "desk"} onClick={() => setView("desk")}>Desk</button>
+        <button type="button" aria-pressed={view === "closeup"} onClick={() => setView("closeup")}>Close-up</button>
+        <button type="button" aria-pressed={view === "portrait"} onClick={() => setView("portrait")}>Portrait</button>
+        <button type="button" aria-pressed={view === "study"} onClick={() => setView("study")}>The study</button>
+      </div>
     </div>
   );
 }

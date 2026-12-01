@@ -1,1 +1,9 @@
 .claude
+
+# Build / runtime leftovers
+__pycache__/
+*.pyc
+*.tsbuildinfo
+.next-dev/
+.venv/
+livekit-voice-agent/chroma_store/

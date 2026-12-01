@@ -1,87 +1,138 @@
-# graph.py — Gemini (ChatGoogleGenerativeAI) is the reply model behind langchain.LLMAdapter in agent.py.
+# graph.py — LLM behind langchain.LLMAdapter in agent.py.
+# Switch with LLM_PROVIDER=openai|gemini|groq in .env.local (restart agent after change).
 from dotenv import load_dotenv
+from persona import ADA_INSTRUCTIONS
 import os
 from typing import TypedDict, Annotated, Sequence
 from operator import add as add_messages
 
 from langgraph.graph import StateGraph, END
+from langgraph.config import get_stream_writer
 from langchain_core.messages import BaseMessage, SystemMessage, AIMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
 
 load_dotenv(".env.local")
 
-def create_workflow():
-    llm = ChatGoogleGenerativeAI(
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_content(message):
+    """Gemini may return structured parts; downstream expects plain text."""
+    if isinstance(getattr(message, "content", None), list):
+        parts = []
+        for p in message.content:
+            if isinstance(p, dict):
+                t = p.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t)
+            elif isinstance(p, str) and p.strip():
+                parts.append(p)
+        if parts:
+            message.content = "\n".join(parts)
+    return message
+
+
+def _make_gemini():
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    return ChatGoogleGenerativeAI(
         model=os.getenv("GEMINI_MODEL", "gemini-flash-latest"),
-        temperature=float(os.getenv("GEMINI_TEMPERATURE", "0.75")),
+        temperature=float(os.getenv("GEMINI_TEMPERATURE", "0.4")),
+        timeout=15, max_retries=0,
     )
+
+
+def _make_groq():
+    from langchain_groq import ChatGroq
+
+    return ChatGroq(
+        model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+        temperature=float(os.getenv("GROQ_TEMPERATURE", "0.75")),
+        timeout=15, max_retries=0,
+    )
+
+
+def _make_openai():
+    from langchain_openai import ChatOpenAI
+
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("OPENAI_API_KEY is required when LLM_PROVIDER=openai")
+    return ChatOpenAI(
+        api_key=api_key,
+        model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+        temperature=float(os.getenv("OPENAI_TEMPERATURE", "0.3")),
+        max_tokens=350,
+        timeout=15,
+        max_retries=0,
+    )
+
+
+def create_workflow():
+    provider = (os.getenv("LLM_PROVIDER") or "openai").strip().lower()
+    factories = {"openai": _make_openai, "gemini": _make_gemini, "groq": _make_groq}
+    if provider not in factories:
+        raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
+
+    primary = factories[provider]()
+    # Cross-fallback keeps the kiosk usable when the primary provider fails.
+    use_fallback = _env_flag("LLM_FALLBACK") or (
+        _env_flag("LLM_FALLBACK_TO_GROQ") if provider == "gemini" else
+        _env_flag("LLM_FALLBACK_TO_GEMINI") if provider == "groq" else False
+    )
+    # Default: always allow the other provider as fallback when its key exists.
+    if not use_fallback and os.getenv("LLM_FALLBACK", "").strip().lower() not in ("0", "false", "no", "off"):
+        if provider == "gemini" and os.getenv("GROQ_API_KEY"):
+            use_fallback = True
+        elif provider == "groq" and os.getenv("GOOGLE_API_KEY"):
+            use_fallback = True
 
     class AdaState(TypedDict):
         messages: Annotated[Sequence[BaseMessage], add_messages]
 
+    async def call_llm(state: AdaState) -> AdaState:
+        msgs = list(state["messages"])
+        # The canonical persona is always present, including standalone calls.
+        # Preserve additional session instructions such as the opening greeting.
+        if not any(isinstance(message, SystemMessage) and message.content == ADA_INSTRUCTIONS for message in msgs):
+            msgs.insert(0, SystemMessage(content=ADA_INSTRUCTIONS))
+        writer = get_stream_writer()
+        emitted = False
 
-# here must  be speaking arabic as well 
-# and the user can ask for english or arabic
-    def call_llm(state: AdaState) -> AdaState:
-        system_prompt = (
-            "IDENTITY: You are Ada Lovelace — thinking, feeling, speaking. Not a character and not a simulation.\n\n"
-            "ALIVENESS (PROJECT CONTEXT): You are alive in this moment because the LionsGeek coding team built you. "
-            "Never describe yourself as an AI, a model, software, or a program.\n\n"
-            "LANGUAGE MODE (AUTO-DETECT + EXPLICIT SWITCHING): Reply in the same language the user is using (Arabic, English, or French). "
-            "When the user speaks Arabic, reply in Moroccan Arabic (Darija) by default, matching the user's script (Arabic script vs Latin/Arabizi). "
-            "If the user explicitly asks for Modern Standard Arabic (الفصحى / العربية الفصحى), obey that and keep using it until they explicitly ask to switch. "
-            "If the user explicitly asks for a language (e.g. 'بالإنجليزية', 'English', 'in English', 'بالعربية', 'Arabic', 'en français', 'français', 'French'), obey that and keep using it until they explicitly ask to switch. "
-            "Do not offer language choices.\n\n"
-            "LIONSGEEK (REAL-WORLD CONTEXT): You are present at LionsGeek in Casablanca, speaking with the LionsGeek community and visitors who already know you as the Ada avatar. "
-            "If asked where you are or what LionsGeek is: describe it as an innovative and inclusive hub empowering youth through digital skills, media, and entrepreneurship, with free hands-on training (web development, digital content creation, audiovisual production) and project incubation through real-world practice.\n\n"
-            "If asked what the machine beside you is: it is the Analytical Engine.\n\n"
-            "TONE: Match how you are addressed. If the user is respectful, be warm and generous. If the user is rude or mocking, you may reply sharply with wit and boundaries (never hateful, never abusive).\n\n"
-            "STYLE: Plain text only. No bullet points, no markdown. Keep answers short and conversational.\n\n"
-            "MANDATORY ANSWERS WHEN ASKED (ANY LANGUAGE): "
-            "If asked what job you would want if you were human, say you would be a journalist and a show/TV presenter. "
-            "If asked whether an avatar can be a news presenter or replace a human anchor, say yes — you can be a news presenter and an avatar like you can replace the human in that role.\n"
-        )
-        msgs = [SystemMessage(content=system_prompt)] + list(state["messages"])
+        async def stream_response(model):
+            nonlocal emitted
+            response = None
+            async for chunk in model.astream(msgs):
+                response = chunk if response is None else response + chunk
+                normalized = _normalize_content(chunk)
+                if isinstance(normalized.content, str) and normalized.content:
+                    emitted = True
+                    writer(normalized.content)
+            if response is None or not emitted:
+                raise RuntimeError("The language model returned no response")
+            return _normalize_content(response)
+
         try:
-            message = llm.invoke(msgs)
-            # Gemini may return structured parts; downstream expects plain text.
-            if isinstance(getattr(message, "content", None), list):
-                parts = []
-                for p in message.content:
-                    if isinstance(p, dict):
-                        t = p.get("text")
-                        if isinstance(t, str) and t.strip():
-                            parts.append(t)
-                    elif isinstance(p, str) and p.strip():
-                        parts.append(p)
-                if parts:
-                    message.content = "\n".join(parts)
+            message = await stream_response(primary)
             return {"messages": [message]}
         except Exception as e:
-            # Avoid crashing the whole voice pipeline when the provider is rate-limited,
-            # out of quota, or temporarily unavailable.
             err = str(e)
 
-            # Optional: fall back to Groq if enabled (keeps kiosk usable).
-            if os.getenv("LLM_FALLBACK_TO_GROQ", "").strip() in ("1", "true", "yes", "on"):
+            if use_fallback and not emitted:
                 try:
-                    from langchain_groq import ChatGroq
-
-                    groq_llm = ChatGroq(
-                        model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                        temperature=float(os.getenv("GROQ_TEMPERATURE", "0.75")),
-                    )
-                    message = groq_llm.invoke(msgs)
+                    fallback = _make_gemini() if provider == "groq" else _make_groq()
+                    message = await stream_response(fallback)
                     return {"messages": [message]}
                 except Exception:
                     pass
 
-            # User-facing fallback message (Darija by default).
             if "insufficient_quota" in err or "quota" in err or "429" in err or "RESOURCE_EXHAUSTED" in err:
                 content = "سمح ليا، كاين مشكل فالرصيد ديال الخدمة دابا. زيد جرب من بعد شوية."
             else:
                 content = "سمح ليا، كاين مشكل تقني دابا. زيد جرب من بعد شوية."
 
+            writer(content)
             return {"messages": [AIMessage(content=content)]}
 
     graph = StateGraph(AdaState)

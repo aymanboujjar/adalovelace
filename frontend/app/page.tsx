@@ -2,15 +2,16 @@
 
 import { useState, useCallback, useEffect, Suspense, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
+import dynamic from "next/dynamic";
 import {
   LiveKitRoom,
   useRemoteParticipants,
   useConnectionState,
   useTracks,
   AudioTrack,
+  StartAudio,
 } from "@livekit/components-react";
 import { ConnectionState, Track } from "livekit-client";
-import { AvatarScene } from "@/components/AvatarScene";
 import { useRemoteAudioLevel } from "@/components/useRemoteAudioLevel";
 import { useLipSync } from "@/components/useLipSync";
 import { useAgentSubtitles } from "@/components/useAgentSubtitles";
@@ -22,6 +23,7 @@ import { PushToTalkBar } from "@/components/PushToTalkBar";
 import { isVoiceAgentParticipant } from "@/lib/livekitParticipants";
 
 const ROOM_NAME = "voice-agent-room";
+const AvatarScene = dynamic(() => import("@/components/AvatarScene").then((module) => module.AvatarScene), { ssr: false });
 
 const SESSION_AUTOJOIN_KEY = "ada_qr_autojoin";
 
@@ -80,7 +82,7 @@ function RoomContent({
   if (connectionState === ConnectionState.Connected) {
     if (agentConnected) {
       statusText =
-        "Ready — use your phone (QR): hold Push to talk there; release to run STT → Groq → TTS. Ada speaks on this screen.";
+        "Ada is ready. Hold Push to talk on your phone to begin.";
       statusClass = "connected";
     } else {
       statusText =
@@ -95,6 +97,7 @@ function RoomContent({
   return (
     <>
       <AgentOnlyAudioRenderer />
+      <StartAudio className="enable-ada-audio" label="Enable Ada's voice" />
       {agentSubtitle ? (
         <div className="ai-subtitles" role="status" aria-live="polite">
           <span className="ai-subtitles-label">Ada</span>
@@ -107,7 +110,10 @@ function RoomContent({
           {dispatchWarning}
         </div>
       )}
-      <ConnectionStatusBar variant="kiosk" />
+      <details className="connection-details">
+        <summary>Connection details</summary>
+        <ConnectionStatusBar variant="kiosk" />
+      </details>
       <PhoneJoinQr compact />
       <div className="controls">
         <button className="btn-disconnect" onClick={onDisconnect}>
@@ -271,8 +277,16 @@ function HomeContent() {
   }, []);
 
   return (
-    <div className={`app${roleMic ? " app--mic-client" : ""}`}>
+    <div className={`app${roleMic ? " app--mic-client" : " app--kiosk"}`}>
       <div className="canvas-wrap" />
+      {!roleMic ? (
+        <header className="study-heading">
+          <p className="study-eyebrow"><span aria-hidden="true" /> LionsGeek presents</p>
+          <h1>Ada Lovelace<span>.</span></h1>
+          <p className="study-description">A mind ahead of her time.</p>
+          <p className="study-dates">Mathematician &amp; visionary <span>1815 — 1852</span></p>
+        </header>
+      ) : null}
       {!roleMic ? (
         <AvatarScene
           volume={audioSceneProps.volume}
@@ -306,23 +320,13 @@ function HomeContent() {
         </LiveKitRoom>
       ) : (
         <>
-          <h1 className="title">
-            {roleMic ? (
-              <>
-                Ada <span>·</span> phone mic
-              </>
-            ) : (
-              <>
-                Avatar <span>·</span> Ada Lovelace
-              </>
-            )}
-          </h1>
+          {roleMic ? <h1 className="title">Ada <span>·</span> phone mic</h1> : null}
           {!roleMic ? <PhoneJoinQr /> : null}
           <div className={`status ${status === "error" ? "disconnected" : ""}`}>
             {status === "idle" &&
               (roleMic
                 ? "Tap Connect after the main screen is in the room (Connect there first)."
-                : "Connect for the avatar · then hold Push to talk (release to process your turn). Scan the QR for the phone mic.")}
+                : "Step into the conversation. Connect, then scan the code with your phone.")}
             {status === "connecting" && "Connecting…"}
             {status === "error" && (error || "Connection failed")}
           </div>
@@ -332,7 +336,7 @@ function HomeContent() {
               onClick={connect}
               disabled={status === "connecting"}
             >
-              {status === "connecting" ? "Connecting…" : "Connect"}
+              {status === "connecting" ? "Connecting…" : roleMic ? "Connect microphone" : "Meet Ada"}
             </button>
           </div>
         </>

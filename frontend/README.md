@@ -37,10 +37,25 @@ Next.js + Three.js app that connects to the LiveKit voice agent and shows a 3D a
 2. Start the **frontend**:
 
    ```bash
-   npm run dev
+   npm run dev:lan
    ```
 
-3. Open [http://localhost:3000](http://localhost:3000), click **Connect**, allow microphone access, and talk to Ada. The avatar’s mouth will move with the agent’s voice.
+3. Open [https://localhost:3000](https://localhost:3000) on the main computer and click **Connect**. Wait for Ada to join. If **Enable Ada's voice** appears, click it.
+
+4. Scan the QR with a phone on the same Wi-Fi. Open the HTTPS link and accept/trust the development certificate if prompted. For a shared installation, use a trusted HTTPS domain via `JOIN_QR_BASE_URL` instead.
+
+5. On the phone, hold **Push to talk**, allow microphone access, and speak once **Listening...** appears. Release to send the turn. If you released during the permission prompt, hold again. Ada's voice, avatar and subtitles stay on the main computer; the phone only supplies the microphone.
+
+The phone does not load the 3D avatar scene. Development output uses `.next-dev`; production builds use `.next`, so building does not overwrite a running development server.
+
+## Checks
+
+```bash
+node --test tests/*.test.cjs
+npm run build
+```
+
+The agent's `scripts/verify_phone_flow.py` tests a synthetic phone audio turn through the real configured LiveKit, speech and reply services in an isolated room. It uses provider API usage; it does not test physical microphone permissions or browser playback.
 
 ## Troubleshooting: “When I speak, nothing happens”
 

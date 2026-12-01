@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { AccessToken, AgentDispatchClient, RoomServiceClient } from "livekit-server-sdk";
 
+const dispatchesInFlight = new Map<string, Promise<void>>();
+
 /** LiveKit API host (https) from env wss URL. */
 function liveKitHost(): string | null {
   const url = process.env.NEXT_PUBLIC_LIVEKIT_URL || process.env.LIVEKIT_URL;
@@ -58,21 +60,54 @@ export async function POST(req: NextRequest) {
     const agentName = process.env.LIVEKIT_AGENT_NAME || "default";
     if (host && !skipAgentDispatch) {
       try {
-        // Prevent multiple agents from being dispatched into the same room (which causes "double voices").
+        const ensureAgent = async () => {
         const roomClient = new RoomServiceClient(host, apiKey, apiSecret);
-        const participants = await roomClient.listParticipants(room);
-        const agentAlreadyInRoom = participants.some((p: any) => {
-          if (p?.kind != null && (p.kind === "AGENT" || p.kind === 2)) return true;
-          if (p?.isAgent === true) return true;
-          return isLikelyVoiceAgentIdentity(p?.identity);
-        });
+        // createDispatch requires the room to exist; ensure it before listing/dispatching.
+        try {
+          await roomClient.createRoom({ name: room, emptyTimeout: 60 * 60, maxParticipants: 20 });
+        } catch (createErr: unknown) {
+          const createMsg = createErr instanceof Error ? createErr.message : String(createErr);
+          // Room already exists is fine; anything else still try dispatch after list fails soft.
+          if (!/already exists|room exists/i.test(createMsg)) {
+            console.warn("createRoom:", createMsg);
+          }
+        }
+
+        // Prevent multiple agents from being dispatched into the same room (double voices).
+        let agentAlreadyInRoom = false;
+        try {
+          const participants = await roomClient.listParticipants(room);
+          agentAlreadyInRoom = participants.some((p: any) => {
+            if (p?.kind != null && (p.kind === "AGENT" || p.kind === 2)) return true;
+            if (p?.isAgent === true) return true;
+            return isLikelyVoiceAgentIdentity(p?.identity);
+          });
+        } catch (listErr: unknown) {
+          const listMsg = listErr instanceof Error ? listErr.message : String(listErr);
+          console.warn("listParticipants:", listMsg);
+        }
+
         if (agentAlreadyInRoom) {
           console.log("Agent already in room — skipping dispatch");
         } else {
-        const dispatchClient = new AgentDispatchClient(host, apiKey, apiSecret);
-        const dispatch = await dispatchClient.createDispatch(room, agentName);
-        console.log("Agent dispatch OK:", JSON.stringify(dispatch));
+          const dispatchClient = new AgentDispatchClient(host, apiKey, apiSecret);
+          const existingDispatches = await dispatchClient.listDispatch(room);
+          const pendingOrRunning = existingDispatches.some((dispatch) =>
+            dispatch.agentName === agentName &&
+            (!dispatch.state?.jobs.length || dispatch.state.jobs.some((job) => !job.state?.endedAt))
+          );
+          if (pendingOrRunning) return;
+          const dispatch = await dispatchClient.createDispatch(room, agentName);
+          console.log("Agent dispatch OK:", JSON.stringify(dispatch));
         }
+        };
+        let task = dispatchesInFlight.get(room);
+        if (!task) {
+          task = ensureAgent();
+          dispatchesInFlight.set(room, task);
+        }
+        try { await task; }
+        finally { if (dispatchesInFlight.get(room) === task) dispatchesInFlight.delete(room); }
       } catch (dispatchErr: unknown) {
         const msg = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
         console.error("AGENT DISPATCH FAILED:", msg);
