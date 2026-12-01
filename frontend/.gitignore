@@ -31,3 +31,5 @@ Thumbs.db
 
 certificates
 .next-dev/
+.vercel
+.env*
